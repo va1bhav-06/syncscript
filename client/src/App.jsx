@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from "react";
 import * as Y from "yjs";
 import "./App.css";
 import Navbar from "./Navbar";
+import { socketConfig } from "./config";
 
 const SERVER_URL = "http://localhost:5000";
 
@@ -42,13 +43,54 @@ function getOrCreateLocalUser() {
   return user;
 }
 
+
+function getResultantState(docState, socketDoc) {
+  // 1. Any error → error
+  if (docState === "error" || socketDoc === "error") {
+    return "error";
+  }
+
+  // 2. Both connected → online
+  if (docState === "connected" && socketDoc === "connected") {
+    return "online";
+  }
+
+  // If socket has given up and provider is not connected → offline
+  if (socketDoc === "disconnected" && docState !== "connected") {
+    return "offline";
+  }
+
+  // If provider has given up and socket is not connected → offline
+  if (docState === "disconnected" && socketDoc !== "connected") {
+    return "offline";
+  }
+
+  // 3. Either connecting → connecting
+  if (docState === "connecting" || socketDoc === "connecting") {
+    return "connecting";
+  }
+
+  // 4. One connected, other disconnected → partial
+  if (
+    (docState === "connected" && socketDoc === "disconnected") ||
+    (docState === "disconnected" && socketDoc === "connected")
+  ) {
+    return "partial";
+  }
+
+  // 5. Everything else (both disconnected, etc.) → offline
+  return "offline";
+}
+
 function App() {
   const [roomSize, setRoomSize] = useState(1);
-  const [status, setStatus] = useState("connecting...");
+  const [status, setStatus] = useState("connecting");
   const [docText, setDocText] = useState("");
   const [isSynced, setIsSynced] = useState(false);
   const [usersData, setUsersData] = useState([]); // 👈 Added sync flag
   const [remoteCursors, setRemoteCursors] = useState({});
+  const [docStatus, setDocStatus] = useState("connecting");
+  const [presenceStatus, setPresenceStatus] = useState("connecting");
 
   const socketRef = useRef(null);
   const ydocRef = useRef(null);
@@ -81,6 +123,17 @@ function App() {
 
     providerRef.current = provider;
 
+    if (providerRef.current.wsconnecting) {
+      setDocStatus("connecting");
+    } else if (providerRef.current.wsconnected) {
+      setDocStatus("connected");
+    } else if (
+      !providerRef.current.wsconnecting &&
+      !providerRef.current.wsconnected
+    ) {
+      setDocStatus("disconnected");
+    }
+
     const ytext = ydoc.getText("shared-text");
     ytextRef.current = ytext;
 
@@ -93,6 +146,10 @@ function App() {
       }
     });
 
+    provider.on("status", (event) => {
+      setDocStatus(event.status);
+    });
+
     // 3. Observe changes coming from other clients or late updates
     const handleYtextChange = () => {
       // Only update state if change came from outside or after sync
@@ -103,9 +160,24 @@ function App() {
     ytext.observe(handleYtextChange);
 
     // 4. Socket.io Setup
-    const socket = io(SERVER_URL);
+    const socket = io(SERVER_URL, {
+      reconnection: socketConfig.reconnection,
+      reconnectionAttempts: socketConfig.reconnectionAttempts,
+      reconnectionDelay: socketConfig.reconnectionDelay,
+      reconnectionDelayMax: socketConfig.reconnectionDelayMax,
+      timeout: socketConfig.timeout, // time to wait for initial connection (ms)
+    });
 
     let user = {};
+    socket.io.on("reconnect_attempt", (attempt) => {
+      if (attempt >= socketConfig.reconnectionAttempts) {
+        setStatus("disconnected");
+      }
+    });
+
+    socket.io.on("reconnect", () => {
+      setStatus("connected");
+    });
 
     socket.on("connect", () => {
       socketRef.current = socket;
@@ -152,6 +224,10 @@ function App() {
       });
     });
 
+    socket.on("disconnect", () => {
+      setStatus("disconnected");
+    });
+
     socket.on("room-state", (size) => setRoomSize(size));
     socket.on("user-joined", (size) => setRoomSize(size));
 
@@ -161,6 +237,10 @@ function App() {
       socket.disconnect();
     };
   }, []);
+
+  useEffect(() => {
+    setPresenceStatus(getResultantState(status, docStatus));
+  }, [status, docStatus]);
 
   const updateCursorAwareness = () => {
     if (providerRef.current && textareaRef.current) {
@@ -232,7 +312,7 @@ function App() {
   return (
     <div className="container">
       <Navbar usersData={usersData} />
-      <p>Status: {status}</p>
+      <p>Status: {presenceStatus}</p>
       <p>Users in room: {roomSize}</p>
 
       {!isSynced ? (
