@@ -1,88 +1,71 @@
-// server.js
-import express from "express";
+import "dotenv/config";
 import { createServer } from "http";
 import { Server } from "socket.io";
-import { isSymbolObject } from "util/types";
+import { WebSocketServer } from "ws";
+import { createStore } from "./src/store.js";
+import { createApp } from "./src/app.js";
+import { docs, setupWSConnection } from "./src/yjsModule.js";
+import { bindYjsPersistence } from "./src/yjsPersistence.js";
+import { registerSocketHandlers } from "./src/socket.js";
 
-const app = express();
-const httpServer = createServer(app);
-const io = new Server(httpServer, {
-  cors: {
-    origin: "*",
-  },
-}); // <--- Socket.IO attached here
+const PORT = Number(process.env.PORT) || 5000;
 
-const rooms = {};
-const documents = new Map();
+const store = createStore({ mongoUri: process.env.MONGODB_URI });
+const { mode } = await store.init();
+console.log(`Persistence initialized in '${mode}' mode`);
 
-io.on("connection", (socket) => {
-  console.log("✅ Server: Client connected with ID:", socket.id);
+bindYjsPersistence(store);
 
-  // Listen for a test event from client
-  socket.on("ping_server", (data) => {
-    console.log("📩 Server received:", data);
-    // Send a response back to this client
-    socket.emit("pong_client", "Hello back from Server!");
-  });
-
-  socket.on("text-change", (docText) => {
-    documents.set(socket.data.roomId, docText);
-    socket.to(socket.data.roomId).emit("text-change", docText);
-  });
-
-  socket.on("join-room", (roomId, user, socket_id) => {
-    socket.join(roomId);
-    socket.data.roomId = roomId;
-
-    if (!rooms[roomId]) rooms[roomId] = new Set();
-    const mySet = rooms[roomId];
-    for (const value of mySet) {
-      for (const key in value)
-        if (value.username == user.name || value.color == user.color)
-          socket.emit("change-username");
-    }
-    const avtar_url = `https://api.dicebear.com/7.x/pixel-art/svg?seed=${user.name}`;
-    
-    const obj = {
-      socket_id,
-      username: user.name,
-      avtar_url,
-      color: user.color
-    }
-    rooms[roomId].add(obj);
-
-    socket.emit("update-awareness", obj);
-
-    if (documents.get(socket.data.roomId) == undefined) {
-      documents.set(socket.data.roomId, "");
-      socket.emit("get-text", "");
-    } else {
-      socket.emit("get-text", documents.get(socket.data.roomId));
-    }
-
-    const roomSize = rooms[roomId].size;
-
-    socket.emit("room-state", roomSize); // back to just this user
-    socket.to(roomId).emit("user-joined", roomSize); // to everyone else in the room
-  });
-
-  // socket.on("get-user", (roomId, socket_id) => {
-  //   const roomSet = rooms[roomId];
-  //   const listOfUser = Array.from(roomSet)
-  //   socket.emit("get-users-list", listOfUser);
-  // });
-
-  socket.on("disconnect", () => {
-    const roomId = socket.data.roomId;
-    if (roomId && rooms[roomId]) {
-      for (const obj of rooms[roomId]) {
-        if (obj.socket_id == socket.id) rooms[roomId].delete(obj);
-      }
-      socket.to(roomId).emit("user-left", rooms[roomId].size);
-    }
-    if (rooms[roomId]) if (rooms[roomId].size == 0) delete rooms[roomId];
-  });
-
+let presenceController = null;
+const app = createApp({
+  store,
+  yjsDocs: docs,
+  getPresenceStats: () => ({
+    activeRooms: presenceController ? presenceController.getRoomCount() : 0,
+  }),
 });
 
-httpServer.listen(5000, () => console.log("Server running on port 5000"));
+const httpServer = createServer(app);
+
+const io = new Server(httpServer, {
+  cors: { origin: "*" },
+  destroyUpgrade: false,
+});
+
+presenceController = registerSocketHandlers(io);
+
+const yjsWss = new WebSocketServer({ noServer: true });
+
+httpServer.on("upgrade", (req, socket, head) => {
+  const url = req.url || "";
+  if (url.startsWith("/socket.io/")) {
+    return;
+  }
+
+  if (url.startsWith("/yjs/")) {
+    const rawDocName = url.slice("/yjs/".length).split("?")[0];
+    const docName = decodeURIComponent(rawDocName || "default-room");
+    yjsWss.handleUpgrade(req, socket, head, (ws) => {
+      setupWSConnection(ws, req, { docName });
+    });
+    return;
+  }
+
+  socket.destroy();
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`SyncScript server running on http://localhost:${PORT}`);
+  console.log(`  - REST API:       http://localhost:${PORT}/api/health`);
+  console.log(`  - Socket.IO:      http://localhost:${PORT}/socket.io`);
+  console.log(`  - Yjs WebSocket:  ws://localhost:${PORT}/yjs/<docId>`);
+});
+
+async function shutdown() {
+  console.log("Shutting down SyncScript server...");
+  await store.close();
+  httpServer.close(() => process.exit(0));
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
